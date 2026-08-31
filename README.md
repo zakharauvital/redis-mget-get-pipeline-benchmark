@@ -1,47 +1,54 @@
-# Redis MGET VS GET VS GET + pipeline benchmark
+# Redis: MGET vs GET vs pipelined GET
 
-This benchmark shows us how faster **MGET** is compared to **GET** and **GET** 
-that is wrapped with Redis' pipeline technique.
+How much does the round trip cost? Reading 60 keys from Redis one by one is **44x slower**
+than reading them with a single `MGET` — even though the work Redis does is identical.
 
+## Results
 
-### What does this benchmark do?
+Reading 60 keys from a dataset of 1,000,000 keys, PHP client, Redis in a local container:
 
-- [benchmark-redis-test.php](app%2Fbenchmark-redis-test.php) creates 1 000 000 keys in Redis
-  - invokes one MGET call with 60 keys
-  - invokes 60 times **GET** with 1 key
-  - invokes 60 times **GET** with 1 key is wrapped with Redis' pipeline technique
-  - calculates execution time for every case
+| Approach | Time | Relative |
+|---|---:|---:|
+| `GET` x60, sequential | 4.1339 ms | 44.5x slower |
+| `GET` x60, pipelined | 0.1240 ms | 1.3x slower |
+| `MGET` x1 | 0.0930 ms | baseline |
 
-### Need to have the following software:
+## Why
 
-```shell
-docker >= 20.10.xx
-Docker Compose version >= v2.x.x
-```
+Redis itself is fast — the cost is in the network round trips, not in the lookups.
 
-### How to run?
+- **Sequential `GET`** pays 60 round trips: send, wait, receive, repeat. The client is idle
+  most of the time.
+- **Pipelining** sends all 60 commands without waiting for individual replies, collapsing
+  60 round trips into one. That alone recovers 33x.
+- **`MGET`** does the same in a single command, and skips the per-command parsing overhead
+  pipelining still has — another 33% on top.
 
-```shell
-docker compose up -d
-```
-### How to stop?
+## What to take from this
 
-```shell
+- Fetching a known set of keys of the same type — use **`MGET`**.
+- Mixing different commands in one batch (`GET` + `HGETALL` + `INCR`) — use **pipelining**;
+  it gets you almost all of the same benefit.
+- Never loop over `GET` in application code. This is the single most common Redis
+  anti-pattern, and it scales linearly with the number of keys and network latency.
+
+Note that the gap widens with network distance. These numbers come from a container on the
+same host, where the round trip is cheapest. Across an actual network — a pod talking to a
+Redis service in another node — the sequential version degrades much further, while `MGET`
+and pipelining stay flat.
+
+## Running it
+
+Requires Docker >= 20.10 and Docker Compose >= v2.
+
+```bash
+docker compose up -d     # seeds 1M keys and runs the benchmark
 docker compose down
 ```
 
-### Conclusion
+The benchmark itself is in `app/benchmark-redis-test.php`.
 
-One invoke MGET is faster than 60x **GET** and is faster than 60x **GET** is wrapped with Redis' pipeline technique.
+## Caveats
 
-You will be able to see the following results:
-```shell
-Connection to Redis is successfully
-
-Redis' keys is generating...
-Generation is successfully
-
-Time get x60: 4.133939743042 ms
-Time get x60 with pipeline : 0.12397766113281 ms
-Time mget x1: 0.092983245849609 ms
-```
+Single run, single Redis node, no pipeline batching limits explored, PHP client (phpredis).
+The absolute numbers are environment-specific; the ratios are what matters here.
